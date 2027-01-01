@@ -1,0 +1,129 @@
+local snapshot, problem, notice, armed
+local busy = false
+local function button(id, label)
+    return { id = id, label = label }
+end
+
+local function card()
+    local s = snapshot
+    local rows = {}
+    local function add(row) table.insert(rows, row) end
+    local sync = {
+        id = "sync", text = busy and "更新中…" or (s and s.updated or "未更新"),
+        actions = not busy and {button("refresh", "刷新")} or nil,
+    }
+    if s then add({id = "identity", label = s.plan, text = s.account}) end
+    if notice then add({id = "notice", text = notice, tone = "warn"}) end
+    if problem then add({id = "problem", text = problem, tone = "error"}) end
+    if not s then
+        add(sync)
+        return rows
+    end
+    add({id = "weekly", label = "7d", text = "", meter = s.used})
+    add({id = "period", label = `·  {s.percent}  ·  {s.reset}  ·`, text = ""})
+    local arrow, rate = s.pace:match("^(%S+) (.+)$")
+    add({id = "pace", label = arrow, text = rate or s.pace, tone = s.paceTone})
+    add({id = "tokens", heading = true, text = "本周期 Token"})
+    if s.tokens then
+        local t = s.tokens
+        add({id = "total", label = t.total, text = `{t.requests} 次请求`})
+        add({id = "input", label = "非缓存输入", text = t.input})
+        add({id = "output", label = "输出", text = t.output})
+        add({id = "read", label = "缓存读取", text = t.read})
+        if t.write ~= "0" then add({id = "write", label = "缓存写入", text = t.write}) end
+        add({id = "hit-rate", label = "缓存命中率", text = t.hitRate})
+        add({id = "estimate", label = "已用 / 推算总额", text = s.estimate})
+        add({id = "recent", heading = true, text = "最近 7 天",
+            chart = {kind = "bars", min = 0, series = t.days}})
+        for i, day in ipairs(t.days) do
+            add({id = `day-{i}`, label = day.label, text = ""})
+        end
+        add({id = "today", label = "今日消耗", text = t.today})
+    else
+        add({text = "未能读取本机用量", tone = "warn"})
+    end
+    local canAct = not busy and not problem and not armed
+    add({id = "bank", heading = true, text = "Reset Bank", label = s.bank,
+        actions = canAct and {button("arm", "重置")} or nil})
+    if s.expiry ~= "无" then
+        add({id = "expiry", label = s.availability, text = `最近到期：{s.expiry}`})
+    end
+    if armed then
+        add({text = "将消耗 1 次，剩余额度不结转", tone = "warn"})
+        add({id = "confirm", text = "重置本周期？", actions = {
+            button("cancel", "取消"), button("spend", "确认消耗 1 次"),
+        }})
+    end
+    add(sync)
+    return rows
+end
+
+tern.chrome.widget("quota", {
+    name = "Codex",
+    description = "周额度与本机最近 7 天的 Token 消耗",
+    icon = "provider-openai",
+    styles = {"bar"},
+    render = function()
+        local s = snapshot
+        return {
+            text = s and ((problem and "旧数据 · " or "") .. s.summary) or (busy and "读取中…" or "未连接"),
+            value = s and s.used, tone = problem and "warn" or (s and s.tone), card = card(),
+        }
+    end,
+})
+
+local function update(target)
+    if busy then return end
+    busy, armed, notice = true, nil, nil
+    local args = {"python3", "-I", "-B", "meter.py"}
+    if target then
+        table.insert(args, "redeem")
+        table.insert(args, target)
+    end
+    tern.chrome.refresh()
+    local function failed()
+        busy = false
+        problem = target and "重置未确认，请先刷新核对" or "读取失败，请检查 OMP 登录或 Python 3"
+        tern.chrome.refresh()
+    end
+    local started = pcall(tern.process.run, args, {timeout_ms = target and 110000 or 40000}, function(r)
+        if r.status ~= 0 then failed() return end
+        local ok, data = pcall(tern.json.decode, r.stdout)
+        if not ok or type(data) ~= "table" then failed() return end
+        busy, problem, notice = false, data.error, data.notice
+        if not problem then snapshot = data end
+        tern.chrome.refresh()
+    end)
+    if not started then failed() end
+end
+
+tern.on("widget_action", function(ev)
+    if ev.widget ~= "quota" then return end
+    if busy then return true end
+    if ev.row == "sync" and ev.act == "refresh" then
+        update()
+    elseif ev.row == "bank" and ev.act == "arm" and snapshot and not problem then
+        notice = nil
+        if not snapshot.target then
+            notice = snapshot.reason
+        else
+            local pending = {target = snapshot.target, untilMs = tern.now() + 15000}
+            armed = pending
+            tern.timer(15000, function()
+                if armed == pending then armed = nil; tern.chrome.refresh() end
+            end)
+        end
+    elseif ev.row == "confirm" and armed then
+        local pending = armed
+        armed = nil
+        if ev.act == "spend" and tern.now() < pending.untilMs then update(pending.target) end
+    end
+    tern.chrome.refresh()
+    return true
+end)
+
+local function poll()
+    if not busy and not armed then update() end
+    tern.timer(60000, poll)
+end
+tern.timer(0, poll)
