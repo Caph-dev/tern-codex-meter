@@ -4,7 +4,6 @@ import os
 import runpy
 import sqlite3
 import subprocess
-import sys
 import time
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -276,10 +275,4 @@ def snapshot(redeem=None):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 1:
-        data = snapshot()
-    elif len(sys.argv) == 3 and sys.argv[1] == 'redeem':
-        data = snapshot(sys.argv[2])
-    else:
-        sys.exit(2)
-    print(json.dumps(data, ensure_ascii=False))
+    runpy.run_path(str(Path(__file__).with_name('guard.py')))['run'](snapshot, redeem=snapshot)

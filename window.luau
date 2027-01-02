@@ -83,13 +83,16 @@ tern.chrome.widget("quota", {
     end,
 })
 
-local function update(target)
+local function update(target, manual)
     if busy then return end
     busy, armed, notice = true, nil, nil
+    pcall(tern.kv.set, "lastQuery", tern.now())
     local args = {tern.runtime.os == "windows" and "python.exe" or "python3", "-I", "-B", "-X", "utf8", "meter.py"}
     if target then
         table.insert(args, "redeem")
         table.insert(args, target)
+    elseif manual then
+        table.insert(args, "refresh")
     end
     tern.chrome.refresh()
     local function failed()
@@ -101,6 +104,10 @@ local function update(target)
         if r.status ~= 0 then failed() return end
         local ok, data = pcall(tern.json.decode, r.stdout)
         if not ok or type(data) ~= "table" then failed() return end
+        if data.pending and not target then
+            tern.timer(5000, function() busy = false; update() end)
+            return
+        end
         busy, problem, notice = false, data.error, data.notice
         if not problem then snapshot = data end
         tern.chrome.refresh()
@@ -112,7 +119,7 @@ tern.on("widget_action", function(ev)
     if ev.widget ~= "quota" then return end
     if busy then return true end
     if ev.row == "sync" and ev.act == "refresh" then
-        update()
+        update(nil, true)
     elseif ev.row == "bank" and ev.act == "arm" and snapshot and not problem then
         notice = nil
         if not snapshot.target then
@@ -137,4 +144,16 @@ local function poll()
     if not busy and not armed then update() end
     tern.timer(60000, poll)
 end
-tern.timer(0, poll)
+-- A reload discards timers, but the previous VM's child keeps running.
+-- Throttle launches across VMs; Python owns the actual cross-process lock.
+local ok, last = pcall(tern.kv.get, "lastQuery")
+local age = ok and type(last) == "number" and tern.now() - last or math.huge
+if age >= 0 and age < 15000 then
+    local read, data = pcall(function()
+        return tern.json.decode(tern.fs.read(tern.plugin.data .. "/refresh.lock", 262144)).data
+    end)
+    if read and data and not data.error then snapshot = data end
+    tern.timer(snapshot and 60000 - age or 5000, poll)
+else
+    tern.timer(ok and 0 or 1500, poll)
+end
