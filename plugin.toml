@@ -1,7 +1,7 @@
 schema = 1
 id = "codex-meter"
 name = "Codex Meter"
-version = "1.6.3"
+version = "1.6.4"
 description = "Codex 周额度、Token 与费用估算、可选跨设备同步和 Reset Bank"
 icon = "provider-openai"
 window = "window.luau"

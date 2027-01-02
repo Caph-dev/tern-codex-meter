@@ -231,9 +231,13 @@ def reset_bank(report, end, now):
 
 
 def snapshot(redeem=None):
-    reports = [r for r in usage()['reports'] if r['provider'] == PROVIDER]
+    payload = usage()
+    reports = [r for r in payload['reports'] if r['provider'] == PROVIDER]
+    if not reports and any(a['provider'] == PROVIDER for a in payload.get('accountsWithoutUsage', [])):
+        return {'error': 'Codex 已登录，OMP 暂未提供额度'}
     if len(reports) != 1:
-        return {'error': '需登录一个 Codex 账号' if not reports else '检测到多个账号，请在 OMP 中选择'}
+        return {'error': '需登录一个 Codex 账号' if not reports else '检测到多个账号，请在 OMP 中选择',
+                'signedOut': True}
     report = reports[0]
     meta = report['metadata']
     credential = meta['credentialId']
@@ -285,7 +289,7 @@ def snapshot(redeem=None):
                 estimate=estimate_quota(totals, used) if totals else None,
                 plan=plan, account=meta.get('email') or 'Codex',
                 updated=datetime.fromtimestamp(report['fetchedAt'] / 1000).strftime('%H:%M') + ' 更新',
-                reset=weekly_reset(end), pace=pace, paceTone=pace_tone,
+                reset=weekly_reset(end), resetAt=end, pace=pace, paceTone=pace_tone,
                 summary=f'{percent}  {countdown(end - now)}',
                 tone='error' if used >= .95 else 'warn' if used >= .8 else 'muted')
 
