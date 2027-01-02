@@ -126,8 +126,7 @@ def tokens(root, cache, start, end, meta, now):
     # Tern runs Python in isolated mode; load only the sibling module, never the working directory.
     if enabled:
         sync = runpy.run_path(str(Path(__file__).with_name('sync.py')))['sync']
-        remote, totals['sync'] = sync(meta, end, days)
-        totals['partial'] = remote is None
+        remote, totals['sync'], totals['syncError'] = sync(meta, end, days)
         if remote is not None:
             counters = tuple(remote[k] for k in ('input', 'output', 'cache_read', 'cache_write'))
             values = (sum(counters), *counters, remote['requests'], remote['unpriced'], remote['cost_usd'])
@@ -145,7 +144,7 @@ def estimate_quota(totals, used):
     usd = totals['usd']
     if totals['unpriced']:
         return f'≥${usd:,.2f} / 缺价' if usd else '缺价 / —'
-    if totals.get('partial') or not usd or not 0 < used <= 1:
+    if totals.get('syncError') or not usd or not 0 < used <= 1:
         return f'${usd:,.2f} / —'
     return f'${usd:,.2f} / ≈${usd / used:,.2f}'
 

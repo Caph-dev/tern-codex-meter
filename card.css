@@ -166,6 +166,10 @@
         flex: 0 0 100%;
         margin-bottom: 0;
     }
+    [data-id='sync-error'] {
+        flex: 0 0 100%;
+        .wgc-k, .wgc-plugin-v { color: var(--cm-fast); }
+    }
     [data-id='total'] {
         align-items: baseline;
         margin: 3px 0 12px;

@@ -31,9 +31,12 @@ local function card()
     add({id = "pace", label = arrow, text = rate or s.pace, tone = s.paceTone})
     add({id = "tokens", heading = true, text = "本周期 Token",
         label = s.tokens and (s.tokens.sync or "本机") or nil,
-        tone = s.tokens and s.tokens.partial and "warn" or nil})
+        tone = s.tokens and s.tokens.syncError and "warn" or nil})
     if s.tokens then
         local t = s.tokens
+        if t.syncError then
+            add({id = "sync-error", label = "同步失败", text = t.syncError, tone = "warn"})
+        end
         add({id = "total", label = t.total, text = `{t.requests} 次请求`})
         add({id = "input", label = "非缓存输入", text = t.input})
         add({id = "output", label = "输出", text = t.output})

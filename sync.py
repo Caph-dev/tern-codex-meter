@@ -6,7 +6,9 @@ import json
 import math
 import re
 import secrets
+import socket
 import sqlite3
+import ssl
 import sys
 import tempfile
 import time
@@ -21,6 +23,10 @@ COUNTERS = ('input', 'output', 'cache_read', 'cache_write', 'requests', 'unprice
 
 
 class SyncError(Exception):
+    pass
+
+
+class TransientError(SyncError):
     pass
 
 
@@ -52,6 +58,8 @@ def request(conn, key, account, end, upload=None):
         raise SyncError('密钥无效')
     if response.status == 409:
         raise SyncError('版本冲突')
+    if response.status in (408, 500, 502, 503, 504):
+        raise TransientError(f'HTTP {response.status}')
     if response.status != 200:
         raise SyncError(f'HTTP {response.status}')
     result = json.loads(response.read(1024 * 1024))
@@ -98,8 +106,7 @@ def stage(db, scope, end, days):
     return row[0]
 
 
-def exchange(db, conn, key, account, scope, device, end):
-    deadline = time.monotonic() + 5
+def exchange(db, conn, key, account, scope, device, end, deadline):
     result = request(conn, key, account, end)
     # Reconcile against the server even after a lost reply or a server restore.
     remote = {s['date']: s for s in result['snapshots'] if s['device'] == device}
@@ -124,33 +131,99 @@ def exchange(db, conn, key, account, scope, device, end):
                               AND revision=?''', (scope, period, day, revision))
     # The service total already includes this device. Never add it a second time.
     total = result['total']
-    if (not isinstance(result['devices'], dict) or any(type(total[k]) is not int or total[k] < 0 for k in COUNTERS)
-            or not math.isfinite(total['cost_usd']) or total['cost_usd'] < 0):
+    if not isinstance(result['devices'], dict) or not _valid_total(total):
         raise SyncError('响应无效')
     return total, len(result['devices'])
+
+
+def _valid_total(total):
+    return (isinstance(total, dict)
+            and all(type(total.get(k)) is int and total[k] >= 0 for k in COUNTERS)
+            and type(total.get('cost_usd')) in (int, float)
+            and 0 <= total['cost_usd'] < math.inf)
 
 
 NETWORK_ERRORS = (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, OverflowError)
 
 
+def _sync_error(exc):
+    # Never display raw exceptions: headers and response bodies can contain secrets.
+    if isinstance(exc, SyncError):
+        return exc
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return SyncError('证书验证失败')
+    if isinstance(exc, ssl.SSLError):
+        return SyncError('TLS 连接失败')
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return TransientError('网络超时')
+    if isinstance(exc, socket.gaierror):
+        return TransientError('域名解析失败')
+    if isinstance(exc, (ConnectionError, http.client.IncompleteRead)):
+        return TransientError('连接中断或被拒绝')
+    if isinstance(exc, OSError):
+        return TransientError('网络不可达')
+    return SyncError('服务响应格式异常')
+
+
+def _refresh(db, url, key, account, scope, device, end):
+    # Re-read server revisions on a new connection: a lost POST reply need not mean a lost write.
+    deadline = time.monotonic() + 8
+    for attempt in range(2):
+        try:
+            with closing(connect(url)) as conn:
+                return exchange(db, conn, key, account, scope, device, end, deadline)
+        except (SyncError, *NETWORK_ERRORS) as exc:
+            error = _sync_error(exc)
+            if attempt:
+                raise SyncError(f'{error}（已重试）') from None
+            if not isinstance(error, TransientError) or time.monotonic() + 0.5 >= deadline:
+                raise error from None
+            time.sleep(0.5)
+
+
 def sync(meta, end, days):
     if not meta.get('accountId'):
-        return None, '本机 · 缺少账号 ID'
+        return None, '本机', '缺少账号 ID'
     identity = [PROVIDER, meta['accountId'], meta.get('orgId') or '']
     account = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     try:
         config = json.loads(CONFIG.read_text(encoding='utf-8-sig'))
         url, key = config['url'], config['key']
-        scope = url + '/' + account
+        if not isinstance(url, str) or not isinstance(key, str):
+            return None, '本机', '配对配置无效'
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, '本机', '无法读取配对配置'
+
+    scope = url + '/' + account
+    cached = None
+    try:
         with closing(sqlite3.connect(CONFIG.with_name('codex.sqlite'), timeout=1)) as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS last_sync (
+                scope TEXT, end INTEGER, saved INTEGER, devices INTEGER, payload TEXT,
+                PRIMARY KEY(scope, end))''')
+            cached = db.execute('SELECT saved,devices,payload FROM last_sync WHERE scope=? AND end=?',
+                                (scope, end)).fetchone()
             device = stage(db, scope, end, days)
-            with closing(connect(url)) as conn:
-                total, n = exchange(db, conn, key, account, scope, device, end)
-        return total, f'已同步 · {n} 台有用量' if n else '已同步 · 暂无用量'
+            total, n = _refresh(db, url, key, account, scope, device, end)
+            with db:
+                db.execute('INSERT OR REPLACE INTO last_sync VALUES (?,?,?,?,?)',
+                           (scope, end, int(time.time()), n, json.dumps(total)))
+        return total, f'已同步 · {n} 台有用量' if n else '已同步 · 暂无用量', None
     except SyncError as exc:
-        return None, f'本机 · {exc}'
-    except (sqlite3.Error, *NETWORK_ERRORS):
-        return None, '本机 · 同步失败'
+        reason = str(exc)
+    except sqlite3.Error as exc:
+        reason = '同步数据库忙' if 'locked' in str(exc) else '同步数据库异常'
+
+    if cached:
+        saved, n, payload = cached
+        try:
+            total = json.loads(payload)
+            stamp = time.strftime('%m/%d %H:%M', time.localtime(saved))
+        except (ValueError, TypeError, OverflowError, OSError):
+            return None, '本机', '同步缓存损坏'
+        if _valid_total(total):
+            return total, f'缓存 · {n} 台 · {stamp}', reason
+    return None, '本机', reason
 
 
 if __name__ == '__main__':
