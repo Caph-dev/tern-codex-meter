@@ -65,6 +65,13 @@
         border-top: 0;
         padding-top: 2px;
     }
+    .wgc-plugin-link {
+        color: var(--accent-ink);
+        text-decoration: none;
+    }
+    .wgc-plugin-link:hover {
+        color: var(--t1);
+    }
     [data-id='identity'] .wgc-k {
         position: absolute;
         top: 13px;
@@ -88,7 +95,7 @@
         align-items: center;
         column-gap: 9px;
     }
-    [data-id='identity'], [data-id='notice'], [data-id='problem'] {
+    [data-id='identity'], [data-id='official'], [data-id='notice'], [data-id='problem'] {
         flex: 0 0 100%;
     }
     [data-id='weekly'], [data-id='period'], [data-id='pace'] {
@@ -107,13 +114,32 @@
     [data-id='weekly'] {
         flex: 1 1 0;
     }
-    [data-id='weekly'] .wgc-meter {
+    [data-id='weekly'] .wgc-plugin-chart {
         flex: 1 1 0;
         height: 6px;
+        border-radius: 3px;
         background: var(--cm-track);
-    }
-    [data-id='weekly'] .wgc-fill {
-        background: var(--cm-ink);
+        .b {
+            flex: none;
+            width: calc(var(--v) * 100%);
+            min-width: 0;
+            max-width: none;
+            height: 100%;
+            border-radius: inherit;
+            background: var(--cm-ink);
+        }
+        .mk {
+            inset: -3px auto auto calc(var(--v) * 100%);
+            width: 8px;
+            height: 12px;
+            margin: 0 0 0 -4px;
+            &::before {
+                inset: 0 3px;
+                border: none;
+                border-radius: 1px;
+                background: var(--cm-fast);
+            }
+        }
     }
     [data-id='pace'] {
         gap: 3px;

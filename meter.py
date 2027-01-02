@@ -1,6 +1,7 @@
 """Read OMP quota and count only this login's local, recorded Codex responses."""
 import json
 import os
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -86,8 +87,10 @@ def recent_usage(db, first, until):
     return dict(days=days, today=token_text)
 
 
-def tokens(root, cache, start, end, credential, now):
-    if not root.is_dir():
+def tokens(root, cache, start, end, meta, now):
+    credential = meta['credentialId']
+    enabled = (HOME / '.tern-meter-sync/config.json').is_file()
+    if not root.is_dir() and not enabled:
         return None
     first = datetime.fromtimestamp(now / 1000).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6)
     since = min(start, int(first.timestamp() * 1000))
@@ -113,19 +116,28 @@ def tokens(root, cache, start, end, credential, now):
             if not path.is_symlink():
                 index_file(db, path, since, end, credential)
         values = db.execute('''SELECT SUM(total), SUM(input), SUM(output), SUM(read), SUM(write),
-                               COUNT(*), COUNT(usd), TOTAL(usd) FROM counts
+                               COUNT(*), COUNT(*) - COUNT(usd), TOTAL(usd) FROM counts
                                WHERE ts >= ? AND ts < ?''', (start, until)).fetchone()
-        recent = recent_usage(db, first, until)
-    totals = {key: compact_tokens(value or 0) for key, value in
-              zip(('total', 'input', 'output', 'read', 'write'), values)}
-    requests, priced, usd = values[5:]
+        totals = recent_usage(db, first, until)
+        if enabled:
+            days = db.execute('''SELECT date(ts / 1000, 'unixepoch'), SUM(input), SUM(output),
+                                  SUM(read), SUM(write), COUNT(*), COUNT(*) - COUNT(usd), TOTAL(usd)
+                                  FROM counts WHERE ts >= ? AND ts < ? GROUP BY 1''', (start, until)).fetchall()
+    # Tern runs Python in isolated mode; load only the sibling module, never the working directory.
+    if enabled:
+        sync = runpy.run_path(str(Path(__file__).with_name('sync.py')))['sync']
+        remote, totals['sync'] = sync(meta, end, days)
+        totals['partial'] = remote is None
+        if remote is not None:
+            counters = tuple(remote[k] for k in ('input', 'output', 'cache_read', 'cache_write'))
+            values = (sum(counters), *counters, remote['requests'], remote['unpriced'], remote['cost_usd'])
+    for key, value in zip(('total', 'input', 'output', 'read', 'write'), values):
+        totals[key] = compact_tokens(value or 0)
+    requests, totals['unpriced'], totals['usd'] = values[5:]
     totals['requests'] = f'{requests:,}'
-    totals['usd'] = usd
-    totals['unpriced'] = requests - priced
     # Match OMP stats: cache reads as a fraction of cached + uncached input.
     inputs, reads = values[1] or 0, values[3] or 0
     totals['hitRate'] = f'{reads / (inputs + reads):.2%}' if inputs + reads else '—'
-    totals.update(recent)
     return totals
 
 
@@ -133,7 +145,7 @@ def estimate_quota(totals, used):
     usd = totals['usd']
     if totals['unpriced']:
         return f'≥${usd:,.2f} / 缺价' if usd else '缺价 / —'
-    if not usd or not 0 < used <= 1:
+    if totals.get('partial') or not usd or not 0 < used <= 1:
         return f'${usd:,.2f} / —'
     return f'${usd:,.2f} / ≈${usd / used:,.2f}'
 
@@ -247,7 +259,7 @@ def snapshot(redeem=None):
         return fresh
     try:
         cache = Path(os.environ['TERN_PLUGIN_DATA']) / 'counts.sqlite'
-        totals = tokens(SESSIONS, cache, start, end, credential, now)
+        totals = tokens(SESSIONS, cache, start, end, meta, now)
     except (OSError, sqlite3.Error, ValueError):
         totals = None
     used = weekly['amount']['usedFraction']
@@ -255,10 +267,10 @@ def snapshot(redeem=None):
     percent = f'{used * 100:.1f}'.removesuffix('.0') + '%'
     plan = meta.get('planType', 'Codex')
     plan = 'Pro Lite' if plan == 'prolite' else plan.title()
-    return dict(bank, tokens=totals, used=used, percent=percent,
+    return dict(bank, tokens=totals, used=used, percent=percent, elapsed=(now - start) / (end - start),
                 estimate=estimate_quota(totals, used) if totals else None,
                 plan=plan, account=meta.get('email') or 'Codex',
-                updated=datetime.fromtimestamp(report['fetchedAt'] / 1000).strftime('%H:%M 更新'),
+                updated=datetime.fromtimestamp(report['fetchedAt'] / 1000).strftime('%H:%M') + ' 更新',
                 reset=weekly_reset(end), pace=pace, paceTone=pace_tone,
                 summary=f'{percent}  {countdown(end - now)}',
                 tone='error' if used >= .95 else 'warn' if used >= .8 else 'muted')

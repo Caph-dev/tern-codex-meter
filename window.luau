@@ -13,17 +13,25 @@ local function card()
         actions = not busy and {button("refresh", "刷新")} or nil,
     }
     if s then add({id = "identity", label = s.plan, text = s.account}) end
+    add({id = "official", label = "官方用量", text = "Codex 用量面板 ↗",
+        href = "https://chatgpt.com/codex/settings/usage"})
     if notice then add({id = "notice", text = notice, tone = "warn"}) end
     if problem then add({id = "problem", text = problem, tone = "error"}) end
     if not s then
         add(sync)
         return rows
     end
-    add({id = "weekly", label = "7d", text = "", meter = s.used})
+    add({id = "weekly", label = "7d", text = "", chart = {
+        kind = "bars", min = 0, max = 1,
+        series = {{value = s.used, title = `额度已用 {s.percent}`}},
+        marks = {{value = s.elapsed, title = string.format("本周期时间已过 %.1f%%", s.elapsed * 100)}},
+    }})
     add({id = "period", label = `·  {s.percent}  ·  {s.reset}  ·`, text = ""})
     local arrow, rate = s.pace:match("^(%S+) (.+)$")
     add({id = "pace", label = arrow, text = rate or s.pace, tone = s.paceTone})
-    add({id = "tokens", heading = true, text = "本周期 Token"})
+    add({id = "tokens", heading = true, text = "本周期 Token",
+        label = s.tokens and (s.tokens.sync or "本机") or nil,
+        tone = s.tokens and s.tokens.partial and "warn" or nil})
     if s.tokens then
         local t = s.tokens
         add({id = "total", label = t.total, text = `{t.requests} 次请求`})
@@ -33,12 +41,12 @@ local function card()
         if t.write ~= "0" then add({id = "write", label = "缓存写入", text = t.write}) end
         add({id = "hit-rate", label = "缓存命中率", text = t.hitRate})
         add({id = "estimate", label = "已用 / 推算总额", text = s.estimate})
-        add({id = "recent", heading = true, text = "最近 7 天",
+        add({id = "recent", heading = true, text = t.sync and "本机最近 7 天" or "最近 7 天",
             chart = {kind = "bars", min = 0, series = t.days}})
         for i, day in ipairs(t.days) do
             add({id = `day-{i}`, label = day.label, text = ""})
         end
-        add({id = "today", label = "今日消耗", text = t.today})
+        add({id = "today", label = t.sync and "本机今日消耗" or "今日消耗", text = t.today})
     else
         add({text = "未能读取本机用量", tone = "warn"})
     end
