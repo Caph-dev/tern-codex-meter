@@ -1,7 +1,7 @@
 schema = 1
 id = "codex-meter"
 name = "Codex Meter"
-version = "1.5.2"
+version = "1.5.3"
 description = "Codex 周额度、Token 与缓存命中率、近 7 天消耗和 Reset Bank"
 icon = "provider-openai"
 window = "window.luau"

@@ -75,7 +75,7 @@ tern.chrome.widget("quota", {
 local function update(target)
     if busy then return end
     busy, armed, notice = true, nil, nil
-    local args = {"python3", "-I", "-B", "meter.py"}
+    local args = {tern.runtime.os == "windows" and "python.exe" or "python3", "-I", "-B", "-X", "utf8", "meter.py"}
     if target then
         table.insert(args, "redeem")
         table.insert(args, target)

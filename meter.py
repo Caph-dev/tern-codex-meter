@@ -11,7 +11,8 @@ from pathlib import Path
 
 PROVIDER = 'openai-codex'
 HOME = Path.home()
-MANAGED = HOME / 'Library/Application Support/Tern/omp/bin/omp'
+MANAGED = (Path(os.environ['LOCALAPPDATA']) / 'Tern/omp/bin/omp.exe' if os.name == 'nt'
+           else HOME / 'Library/Application Support/Tern/omp/bin/omp')
 OMP = str(MANAGED) if MANAGED.is_file() else 'omp'
 SESSIONS = HOME / '.omp/agent/sessions'
 
