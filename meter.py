@@ -88,11 +88,15 @@ def recent_usage(db, first, until):
 
 def tokens(root, cache, start, end, meta, now):
     credential = meta['credentialId']
-    enabled = (HOME / '.tern-meter-sync/config.json').is_file()
-    if not root.is_dir() and not enabled:
+    sync = None
+    if (HOME / '.tern-meter-sync/config.json').is_file():
+        sync = runpy.run_path(str(Path(__file__).with_name('sync.py')))
+    if not root.is_dir() and not sync:
         return None
     first = datetime.fromtimestamp(now / 1000).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6)
-    since = min(start, int(first.timestamp() * 1000))
+    duration = end - start
+    margin = sync['TOLERANCE_MS'] if sync else 0
+    since = min(start - margin, int(first.timestamp() * 1000))
     until = min(end, now + 1)
     # Keep only offsets and counters, never prompts, completions, email or OAuth data.
     with closing(sqlite3.connect(cache)) as db, db:
@@ -107,28 +111,34 @@ def tokens(root, cache, start, end, meta, now):
             db.execute('CREATE INDEX counts_ts ON counts(ts)')
             db.execute('PRAGMA user_version = 2')
         period = db.execute('SELECT * FROM period').fetchone()
-        if not period or period[0] > since or period[1:] != (end, credential):
+        # Index a small margin once; clock jitter must not rescan every session.
+        if (not period or period[0] > since or period[2] != credential
+                or not end <= period[1] <= end + 4 * margin):
             for table in ('files', 'counts', 'period'):
                 db.execute('DELETE FROM ' + table)
-            db.execute('INSERT INTO period VALUES (?,?,?)', (since, end, credential))
+            period = (since - margin, end + 2 * margin, credential)
+            db.execute('INSERT INTO period VALUES (?,?,?)', period)
         for path in root.rglob('*.jsonl'):
             if not path.is_symlink():
-                index_file(db, path, since, end, credential)
+                index_file(db, path, period[0], period[1], credential)
         values = db.execute('''SELECT SUM(total), SUM(input), SUM(output), SUM(read), SUM(write),
                                COUNT(*), COUNT(*) - COUNT(usd), TOTAL(usd) FROM counts
                                WHERE ts >= ? AND ts < ?''', (start, until)).fetchone()
         totals = recent_usage(db, first, until)
-        if enabled:
-            days = db.execute('''SELECT date(ts / 1000, 'unixepoch'), SUM(input), SUM(output),
-                                  SUM(read), SUM(write), COUNT(*), COUNT(*) - COUNT(usd), TOTAL(usd)
-                                  FROM counts WHERE ts >= ? AND ts < ? GROUP BY 1''', (start, until)).fetchall()
-    # Tern runs Python in isolated mode; load only the sibling module, never the working directory.
-    if enabled:
-        sync = runpy.run_path(str(Path(__file__).with_name('sync.py')))['sync']
-        remote, totals['sync'], totals['syncError'] = sync(meta, end, days)
-        if remote is not None:
-            counters = tuple(remote[k] for k in ('input', 'output', 'cache_read', 'cache_write'))
-            values = (sum(counters), *counters, remote['requests'], remote['unpriced'], remote['cost_usd'])
+        if sync:
+            db.commit()  # Don't hold the local index write lock across HTTP requests.
+
+            def days(anchor):
+                totals['periodEnd'] = anchor
+                return db.execute('''SELECT date(ts / 1000, 'unixepoch'), SUM(input), SUM(output),
+                                     SUM(read), SUM(write), COUNT(*), COUNT(*) - COUNT(usd), TOTAL(usd)
+                                     FROM counts WHERE ts >= ? AND ts < ? GROUP BY 1''',
+                                  (anchor - duration, min(anchor, now + 1))).fetchall()
+
+            remote, totals['sync'], totals['syncError'] = sync['sync'](meta, end, days)
+            if remote is not None:
+                counters = tuple(remote[k] for k in ('input', 'output', 'cache_read', 'cache_write'))
+                values = (sum(counters), *counters, remote['requests'], remote['unpriced'], remote['cost_usd'])
     for key, value in zip(('total', 'input', 'output', 'read', 'write'), values):
         totals[key] = compact_tokens(value or 0)
     requests, totals['unpriced'], totals['usd'] = values[5:]
@@ -248,8 +258,10 @@ def snapshot(redeem=None):
         if result.returncode != 0:
             return {'error': '重置未确认，请先刷新核对，勿重复提交'}
         try:
+            if (HOME / '.tern-meter-sync/config.json').is_file():
+                runpy.run_path(str(Path(__file__).with_name('sync.py')))['remember_reset'](meta, end)
             fresh = snapshot()
-        except READ_ERRORS:
+        except (*READ_ERRORS, sqlite3.Error, KeyError, TypeError):
             fresh = {'error': '请刷新核对新周期'}
         fresh['notice'] = 'OMP 已确认重置成功'
         fresh.pop('target', None)
@@ -258,6 +270,10 @@ def snapshot(redeem=None):
     try:
         cache = Path(os.environ['TERN_PLUGIN_DATA']) / 'counts.sqlite'
         totals = tokens(SESSIONS, cache, start, end, meta, now)
+        anchor = totals.get('periodEnd') if totals else None
+        if anchor and anchor - window['durationMs'] <= now < anchor:
+            end = anchor
+            start = end - window['durationMs']
     except (OSError, sqlite3.Error, ValueError):
         totals = None
     used = weekly['amount']['usedFraction']

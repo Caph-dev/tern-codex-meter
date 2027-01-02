@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 PROVIDER = 'openai-codex'
+TOLERANCE_MS = 60_000
 CONFIG = Path.home() / '.tern-meter-sync/config.json'
 COUNTERS = ('input', 'output', 'cache_read', 'cache_write', 'requests', 'unpriced')
 
@@ -42,13 +43,16 @@ def connect(url):
     raise SyncError('需要 HTTPS 或本机隧道')
 
 
-def request(conn, key, account, end, upload=None):
+def request(conn, key, account, end, upload=None, previous=None):
     # http.client never follows redirects with the bearer token.
     if not re.fullmatch('[A-Za-z0-9_-]{32,96}', key):
         raise SyncError('密钥格式错误')
     scope = dict(provider=PROVIDER, account=account, period_end=end)
     headers = {'Authorization': 'Bearer ' + key}
-    if upload is None:
+    if previous is not None:
+        params = dict(scope, previous_period_end=previous)
+        conn.request('POST', '/v1/usage?' + urlencode(params), headers=headers)
+    elif upload is None:
         conn.request('GET', '/v1/usage?' + urlencode(scope), headers=headers)
     else:
         headers['Content-Type'] = 'application/json'
@@ -65,6 +69,12 @@ def request(conn, key, account, end, upload=None):
     result = json.loads(response.read(1024 * 1024))
     if not isinstance(result, dict) or any(result.get(k) != v for k, v in scope.items()):
         raise SyncError('响应不匹配')
+    anchor = result.get('canonical_period_end', end)
+    aliases = result.get('period_aliases', [])
+    if (type(anchor) is not int or abs(anchor - end) > TOLERANCE_MS
+            or not isinstance(aliases, list)
+            or any(type(a) is not int or abs(a - anchor) > TOLERANCE_MS for a in aliases)):
+        raise SyncError('周期响应不匹配')
     if upload and result.get('result') not in ('applied', 'unchanged'):
         raise SyncError('版本冲突')
     return result
@@ -86,35 +96,111 @@ def pair(url):
         path.unlink(missing_ok=True)
 
 
-def stage(db, scope, end, days):
+def account_id(meta):
+    identity = [PROVIDER, meta['accountId'], meta.get('orgId') or '']
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def remember_reset(meta, end):
+    # Persist before re-reading OMP: the new window may not be available immediately.
+    if not meta.get('accountId') or not CONFIG.is_file():
+        return
+    url = json.loads(CONFIG.read_text(encoding='utf-8-sig'))['url']
+    with closing(sqlite3.connect(CONFIG.with_name('codex.sqlite'), timeout=1)) as db, db:
+        initialize(db)
+        db.execute('INSERT OR REPLACE INTO resets VALUES (?,0,?)', (url + '/' + account_id(meta), end))
+
+
+def initialize(db):
     db.execute('CREATE TABLE IF NOT EXISTS identity (device TEXT NOT NULL)')
     db.execute('''CREATE TABLE IF NOT EXISTS daily (
         scope TEXT, end INTEGER, day TEXT, revision INTEGER, payload TEXT, pending INTEGER,
         PRIMARY KEY(scope, end, day))''')
+    db.execute('''CREATE TABLE IF NOT EXISTS periods (
+        scope TEXT, observed INTEGER, anchor INTEGER, PRIMARY KEY(scope, observed))''')
+    db.execute('''CREATE TABLE IF NOT EXISTS resets (
+        scope TEXT, end INTEGER, previous INTEGER, PRIMARY KEY(scope, end))''')
     with db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT device FROM identity').fetchone()
         if not row:
             row = (secrets.token_hex(16),)
             db.execute('INSERT INTO identity VALUES (?)', row)
+    return row[0]
+
+
+def stage(db, scope, end, days, merged=False):
+    with db:
         for day, *counts, cost in days:
             usage = dict(zip(COUNTERS, counts), cost_usd=round(cost, 6))
+            if merged:
+                existing = db.execute('SELECT payload FROM daily WHERE scope=? AND end=? AND day=?',
+                                      (scope, end, day)).fetchone()
+                if existing and json.loads(existing[0])['requests'] > usage['requests']:
+                    continue
             db.execute('''INSERT INTO daily VALUES (?,?,?,1,?,1)
                 ON CONFLICT(scope,end,day) DO UPDATE SET
                 revision=revision+1,payload=excluded.payload,pending=1
                 WHERE payload != excluded.payload''', (scope, end, day, json.dumps(usage)))
-    return row[0]
 
 
-def exchange(db, conn, key, account, scope, device, end, deadline):
-    result = request(conn, key, account, end)
-    # Reconcile against the server even after a lost reply or a server restore.
+def known_end(db, scope, end):
+    row = db.execute('SELECT anchor FROM periods WHERE scope=? AND observed=?', (scope, end)).fetchone()
+    return row[0] if row else end
+
+
+def reconcile(db, scope, observed, result, device):
+    # Only fold keys confirmed by the server. Local proximity alone can cross a Reset Bank boundary.
+    end = result.get('canonical_period_end', observed)
+    aliases = set(result.get('period_aliases', ())) | {observed}
+    aliases.discard(end)
     remote = {s['date']: s for s in result['snapshots'] if s['device'] == device}
-    rows = db.execute('''SELECT end,day,revision,payload,pending FROM daily
-        WHERE scope=? AND (end=? OR pending=1) ORDER BY end DESC,day''', (scope, end)).fetchall()
-    for period, day, revision, payload, pending in rows:
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('DELETE FROM periods WHERE scope=? AND observed=?', (scope, end))
+        for alias in sorted(aliases):
+            db.execute('''INSERT INTO periods VALUES (?,?,?) ON CONFLICT(scope,observed)
+                          DO UPDATE SET anchor=excluded.anchor WHERE anchor!=excluded.anchor''', (scope, alias, end))
+            db.execute('DELETE FROM last_sync WHERE scope=? AND end=?', (scope, alias))
+            for day, rev, payload in db.execute('SELECT day,revision,payload FROM daily WHERE scope=? AND end=?',
+                                                (scope, alias)).fetchall():
+                other = db.execute('SELECT revision,payload FROM daily WHERE scope=? AND end=? AND day=?',
+                                   (scope, end, day)).fetchone()
+                if other:
+                    if (json.loads(other[1])['requests'], other[0]) > (json.loads(payload)['requests'], rev):
+                        payload = other[1]
+                    rev = max(rev, other[0])
+                db.execute('INSERT OR REPLACE INTO daily VALUES (?,?,?,?,?,1)', (scope, end, day, rev, payload))
+            db.execute('DELETE FROM daily WHERE scope=? AND end=?', (scope, alias))
+        db.execute('DELETE FROM resets WHERE scope=? AND end=?', (scope, observed))
+    return end, remote, bool(aliases)
+
+
+def exchange(db, conn, key, account, scope, device, observed, deadline, days=None):
+    previous = db.execute('SELECT previous FROM resets WHERE scope=? AND end=?', (scope, observed)).fetchone()
+    result = request(conn, key, account, observed, previous=previous[0] if previous else None)
+    end, remote, merged = reconcile(db, scope, observed, result, device)
+    if days is not None:
+        stage(db, scope, end, days(end), merged)
+    rows = db.execute('''SELECT day,revision,payload,pending FROM daily
+        WHERE scope=? AND end=? ORDER BY day''', (scope, end)).fetchall()
+    for day, revision, payload, pending in rows:
         usage = json.loads(payload)
-        other = remote.get(day) if period == end else None
+        other = remote.get(day)
+        if merged and other:
+            # Revision sequences on opposite sides of a split were independent.
+            if other['usage'] == usage and revision == other['revision'] and not pending:
+                continue
+            if other['usage']['requests'] > usage['requests'] or other['usage'] == usage:
+                with db:
+                    db.execute('UPDATE daily SET revision=?,payload=?,pending=0 WHERE scope=? AND end=? AND day=?',
+                               (other['revision'], json.dumps(other['usage']), scope, end, day))
+                continue
+            if usage['requests'] > other['usage']['requests'] and revision <= other['revision']:
+                revision = other['revision'] + 1
+                with db:
+                    db.execute('UPDATE daily SET revision=?,pending=1 WHERE scope=? AND end=? AND day=?',
+                               (revision, scope, end, day))
         if other and (other['revision'] > revision or
                       (other['revision'] == revision and other['usage'] != usage)):
             raise SyncError('版本冲突')
@@ -122,18 +208,18 @@ def exchange(db, conn, key, account, scope, device, end, deadline):
             if time.monotonic() >= deadline:
                 raise SyncError('正在补传')
             upload = dict(device=device, date=day, revision=revision, usage=usage)
-            reply = request(conn, key, account, period, upload)
-            if period == end:
-                result = reply
+            result = request(conn, key, account, end, upload)
+            if result.get('canonical_period_end', end) != end:
+                raise TransientError('周期已校准')
         if pending:
             with db:
                 db.execute('''UPDATE daily SET pending=0 WHERE scope=? AND end=? AND day=?
-                              AND revision=?''', (scope, period, day, revision))
+                              AND revision=?''', (scope, end, day, revision))
     # The service total already includes this device. Never add it a second time.
     total = result['total']
     if not isinstance(result['devices'], dict) or not _valid_total(total):
         raise SyncError('响应无效')
-    return total, len(result['devices'])
+    return end, total, len(result['devices'])
 
 
 def _valid_total(total):
@@ -165,13 +251,22 @@ def _sync_error(exc):
     return SyncError('服务响应格式异常')
 
 
-def _refresh(db, url, key, account, scope, device, end):
+def _refresh(db, url, key, account, scope, device, end, days):
     # Re-read server revisions on a new connection: a lost POST reply need not mean a lost write.
     deadline = time.monotonic() + 8
     for attempt in range(2):
         try:
             with closing(connect(url)) as conn:
-                return exchange(db, conn, key, account, scope, device, end, deadline)
+                # Drain older offline periods first so an alias cannot overwrite the current total.
+                pending = db.execute('''SELECT end FROM resets WHERE scope=?
+                    UNION SELECT DISTINCT end FROM daily WHERE scope=? AND pending=1 ORDER BY end''',
+                                     (scope, scope)).fetchall()
+                for (period,) in pending:
+                    if period != end and period != known_end(db, scope, end):
+                        if time.monotonic() >= deadline:
+                            raise SyncError('正在补传')
+                        exchange(db, conn, key, account, scope, device, period, deadline)
+                return exchange(db, conn, key, account, scope, device, end, deadline, days)
         except (SyncError, *NETWORK_ERRORS) as exc:
             error = _sync_error(exc)
             if attempt:
@@ -184,8 +279,7 @@ def _refresh(db, url, key, account, scope, device, end):
 def sync(meta, end, days):
     if not meta.get('accountId'):
         return None, '本机', '缺少账号 ID'
-    identity = [PROVIDER, meta['accountId'], meta.get('orgId') or '']
-    account = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    account = account_id(meta)
     try:
         config = json.loads(CONFIG.read_text(encoding='utf-8-sig'))
         url, key = config['url'], config['key']
@@ -201,13 +295,29 @@ def sync(meta, end, days):
             db.execute('''CREATE TABLE IF NOT EXISTS last_sync (
                 scope TEXT, end INTEGER, saved INTEGER, devices INTEGER, payload TEXT,
                 PRIMARY KEY(scope, end))''')
-            cached = db.execute('SELECT saved,devices,payload FROM last_sync WHERE scope=? AND end=?',
-                                (scope, end)).fetchone()
-            device = stage(db, scope, end, days)
-            total, n = _refresh(db, url, key, account, scope, device, end)
+            device = initialize(db)
+            reset = db.execute('SELECT previous FROM resets WHERE scope=? AND end=0', (scope,)).fetchone()
+            if reset:
+                previous = reset[0]
+                if end <= previous:
+                    return None, '本机', '等待重置后的新周期'
+                with db:
+                    db.execute('DELETE FROM resets WHERE scope=? AND end=0', (scope,))
+                    if end - previous <= 2 * TOLERANCE_MS:
+                        db.execute('INSERT OR REPLACE INTO resets VALUES (?,?,?)', (scope, end, previous))
+                    db.execute('DELETE FROM periods WHERE scope=? AND observed=?', (scope, end))
+            daily = days if callable(days) else lambda _: days
+            try:
+                anchor, total, n = _refresh(db, url, key, account, scope, device, end, daily)
+            except SyncError:
+                anchor = known_end(db, scope, end)
+                stage(db, scope, anchor, daily(anchor), merged=anchor != end)
+                cached = db.execute('SELECT saved,devices,payload FROM last_sync WHERE scope=? AND end=?',
+                                    (scope, anchor)).fetchone()
+                raise
             with db:
                 db.execute('INSERT OR REPLACE INTO last_sync VALUES (?,?,?,?,?)',
-                           (scope, end, int(time.time()), n, json.dumps(total)))
+                           (scope, anchor, int(time.time()), n, json.dumps(total)))
         return total, f'已同步 · {n} 台有用量' if n else '已同步 · 暂无用量', None
     except SyncError as exc:
         reason = str(exc)
